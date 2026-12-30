@@ -37,7 +37,7 @@ HSMeterUI/
 
 ## 数据与渲染设计
 
-- `RawVehicleFrame` / `RawLaneFrame` → `InstrumentModel::applyRaw()`：非有限值、超范围帧拒绝并置 `WarningSensorFault`；EMA 滤波（车速 τ=0.08s、转速 τ=0.12s、曲率/偏移 τ=0.15s）；车道点列剔除 NaN/Inf、z 越界、z 非递增、|x|>8m 的离群点并做逐帧平滑；车道数据 300ms 超时降级为 `Lost`，数据恢复后自动回到正常状态。
+- `RawVehicleFrame` / `RawLaneFrame` → `InstrumentModel::applyRaw()`：非有限值、超范围帧拒绝并置 `WarningSensorFault`；EMA 滤波（车速 τ=0.08s、转速 τ=0.12s、曲率/偏移 τ=0.15s）；车道点列剔除 NaN/Inf、z 越界、z 非递增、|x|>8m 的离群点，并按物理距离 `z` 插值做逐帧平滑（与点列数量/采样分布解耦，状态切换时重置平滑历史）；状态颜色与置信度在 0.12s 内平滑过渡，避免「识别中→正常」等切换出现道路撕裂或闪跳；车道数据 300ms 超时降级为 `Lost`，数据恢复后自动回到正常状态。
 - 状态颜色由 C++ 模型给出（`laneColor` 供 QML，`LaneFrame::color` 供 OpenGL）：识别中蓝灰、正常绿、弱识别琥珀、丢失透明、故障红、接管橙红。
 - 渲染层一次性分配固定容量 `QSGGeometry`（4 线 × 96 点 × 2 顶点 = 768 顶点，`StreamPattern`），每帧原地改写顶点/索引并调用 `setVertexCount()` / `setIndexCount()`（Qt ≥ 6.10），不重建节点或缓冲。
 - 顶点属性：`a_position`、 `a_meta = (t, 带符号距离)`（负值表示虚线，绝对值为米制距离）、`a_edge = (±1, 真实半宽 px)`。std140 UBO 共 112 字节：`qt_Matrix(64) + qt_Opacity(4) + pad(12) + color(16) + params(16)`。

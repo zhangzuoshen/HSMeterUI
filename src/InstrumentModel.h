@@ -56,6 +56,8 @@ signals:
 private:
     static qreal ema(qreal prev, qreal value, qreal tau, qreal dt);
     static QColor colorFor(hs::LaneStatus status);
+    static float samplePrevX(
+        const QVarLengthArray<QVector2D, hs::kMaxLanePoints> &prev, float z, bool *ok);
 
     mutable QMutex m_mutex;
     hs::LaneFrame m_laneFrame;
@@ -75,6 +77,8 @@ private:
     quint32 m_warnings = 0;
     quint32 m_statusIcons = 0;
     bool m_degraded = false;
-    float m_prevX[hs::kMaxLaneLines][hs::kMaxLanePoints] = {};
-    bool m_prevValid[hs::kMaxLaneLines][hs::kMaxLanePoints] = {};
+    QVarLengthArray<QVector2D, hs::kMaxLanePoints> m_prevLine[hs::kMaxLaneLines];
+    hs::LaneStatus m_lastStatus = hs::LaneStatus::Detecting;
+    QColor m_displayColor = colorFor(hs::LaneStatus::Detecting);
+    qreal m_displayConfidence = 0.25;
 };

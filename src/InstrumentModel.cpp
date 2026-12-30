@@ -96,6 +96,23 @@ QColor InstrumentModel::colorFor(hs::LaneStatus status)
     return QColor(130, 145, 160, 0);
 }
 
+float InstrumentModel::samplePrevX(
+    const QVarLengthArray<QVector2D, hs::kMaxLanePoints> &prev, float z, bool *ok)
+{
+    *ok = false;
+    const int n = prev.size();
+    if (n < 2 || z < prev[0].y() || z > prev[n - 1].y()) return 0.0f;
+    for (int i = 1; i < n; ++i) {
+        if (prev[i].y() >= z) {
+            const float z0 = prev[i - 1].y(), z1 = prev[i].y();
+            const float t = (z - z0) / qMax(1e-4f, z1 - z0);
+            *ok = true;
+            return prev[i - 1].x() + t * (prev[i].x() - prev[i - 1].x());
+        }
+    }
+    return 0.0f;
+}
+
 void InstrumentModel::applyRaw(const hs::RawVehicleFrame &raw)
 {
     const qint64 now = hs::steadyNowMs();
@@ -156,10 +173,40 @@ void InstrumentModel::applyRaw(const hs::RawVehicleFrame &raw)
         else status = hs::LaneStatus::Normal;
     }
 
+    // Reset temporal history on status change so differing point counts/distributions
+    // (e.g. Detecting 40 pts -> Normal 96 pts) never blend mismatched distances.
+    if (status != m_lastStatus) {
+        for (auto &prev : m_prevLine) prev.clear();
+        m_lastStatus = status;
+    }
+
+    const float c = std::isfinite(rl.curvature) ? qBound(-0.02f, rl.curvature, 0.02f) : 0.0f;
+    const float d = std::isfinite(rl.lateralOffset) ? qBound(-3.0f, rl.lateralOffset, 3.0f) : 0.0f;
+    const bool curveValid = status != hs::LaneStatus::Lost && status != hs::LaneStatus::Fault;
+    const qreal targetConfidence = curveValid && std::isfinite(rl.confidence)
+        ? qBound(0.0, qreal(rl.confidence), 1.0) : 0.0;
+    const QColor targetColor = colorFor(status);
+    if (!curveValid) {
+        m_displayColor = targetColor;
+        m_displayConfidence = 0.0;
+    } else {
+        const qreal a = 1.0 - std::exp(-dt / 0.12); // smooth color/confidence fade-in
+        m_displayColor.setRedF(m_displayColor.redF() + (targetColor.redF() - m_displayColor.redF()) * a);
+        m_displayColor.setGreenF(m_displayColor.greenF() + (targetColor.greenF() - m_displayColor.greenF()) * a);
+        m_displayColor.setBlueF(m_displayColor.blueF() + (targetColor.blueF() - m_displayColor.blueF()) * a);
+        m_displayColor.setAlphaF(m_displayColor.alphaF() + (targetColor.alphaF() - m_displayColor.alphaF()) * a);
+        m_displayConfidence += (targetConfidence - m_displayConfidence) * a;
+    }
+
     hs::LaneFrame lf;
     lf.timestampMs = now;
     lf.status = status;
-    lf.color = colorFor(status);
+    lf.color = m_displayColor;
+    lf.curvature = curveValid ? float(ema(m_curvature, c, 0.15, dt)) : 0.0f;
+    lf.lateralOffset = curveValid ? float(ema(m_offset, d, 0.15, dt)) : 0.0f;
+    lf.confidence = float(m_displayConfidence);
+    m_curvature = lf.curvature;
+    m_offset = lf.lateralOffset;
 
     const bool drawable = status == hs::LaneStatus::Normal || status == hs::LaneStatus::Weak
         || status == hs::LaneStatus::Takeover || status == hs::LaneStatus::Detecting;
@@ -168,6 +215,7 @@ void InstrumentModel::applyRaw(const hs::RawVehicleFrame &raw)
         for (int li = 0; li < rl.lines.size() && li < hs::kMaxLaneLines; ++li) {
             hs::LaneLine out;
             out.dashed = rl.lines[li].dashed;
+            QVarLengthArray<QVector2D, hs::kMaxLanePoints> filtered;
             float lastZ = -1.0f;
             for (int pi = 0; pi < rl.lines[li].points.size() && pi < hs::kMaxLanePoints; ++pi) {
                 const QVector2D p = rl.lines[li].points[pi];
@@ -175,29 +223,19 @@ void InstrumentModel::applyRaw(const hs::RawVehicleFrame &raw)
                 if (!std::isfinite(p.x()) || !std::isfinite(p.y())) continue;
                 if (p.y() < 1.0f || p.y() > 100.0f || p.y() <= lastZ || std::abs(p.x()) > 8.0f) continue;
                 lastZ = p.y();
-                float x = p.x();
-                if (m_prevValid[li][pi]) {
-                    x = float(0.65 * m_prevX[li][pi] + 0.35 * x); // temporal smoothing
-                }
-                m_prevX[li][pi] = x;
-                m_prevValid[li][pi] = true;
+                // Distance-based temporal smoothing: works for any point count / spacing
+                bool hasPrev = false;
+                const float prevX = samplePrevX(m_prevLine[li], p.y(), &hasPrev);
+                const float x = hasPrev ? float(0.65 * prevX + 0.35 * p.x()) : p.x();
                 out.points.append({x, p.y()});
+                filtered.append(QVector2D(x, p.y()));
             }
+            m_prevLine[li] = filtered;
             if (out.points.size() >= 2) lf.lines.append(out);
         }
     } else {
-        std::memset(m_prevValid, 0, sizeof(m_prevValid));
+        for (auto &prev : m_prevLine) prev.clear();
     }
-
-    const float c = std::isfinite(rl.curvature) ? qBound(-0.02f, rl.curvature, 0.02f) : 0.0f;
-    const float d = std::isfinite(rl.lateralOffset) ? qBound(-3.0f, rl.lateralOffset, 3.0f) : 0.0f;
-    const bool curveValid = status != hs::LaneStatus::Lost && status != hs::LaneStatus::Fault;
-    lf.curvature = curveValid ? float(ema(m_curvature, c, 0.15, dt)) : 0.0f;
-    lf.lateralOffset = curveValid ? float(ema(m_offset, d, 0.15, dt)) : 0.0f;
-    lf.confidence = curveValid && std::isfinite(rl.confidence)
-        ? qBound(0.0f, rl.confidence, 1.0f) : 0.0f;
-    m_curvature = lf.curvature;
-    m_offset = lf.lateralOffset;
 
     m_warnings &= ~(hs::WarningSystemFault | hs::WarningTakeover);
     if (status == hs::LaneStatus::Fault) m_warnings |= hs::WarningSystemFault;
